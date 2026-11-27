@@ -1,0 +1,23 @@
+# Secrets & local runtime config (NEVER commit)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Local approval cache & locks
+.cache/
+scripts/.cache/
+*.lock
+*.tmp
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
