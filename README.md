@@ -48,6 +48,8 @@ chmod +x install.sh
 | `AGY_GUARD_MODEL` | 审核裁判模型名 | `gpt-4o-mini` |
 | `AGY_GUARD_API_STYLE` | 接口类型：`chat` / `responses` / `auto` | `chat` |
 | `AGY_GUARD_TIMEOUT` | 单次审核超时（秒） | `8` |
+| `AGY_GUARD_MAX_TOKENS` | 审核模型最大输出 Token（推理模型建议 ≥512） | `600` |
+| `AGY_GUARD_ALLOW_DECISION` | 放行决策：`auto_approve`（推荐）/ `allow` | `auto_approve` |
 | `AGY_GUARD_CACHE_SCOPE` | 缓存作用域：`conversation`（推荐）/ `global` | `conversation` |
 | `AGY_GUARD_CACHE_TTL` | 会话缓存过期清理时间（秒） | `604800`（7 天） |
 

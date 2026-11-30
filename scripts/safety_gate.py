@@ -41,6 +41,8 @@ MODEL = os.environ.get("AGY_GUARD_MODEL", "gpt-4o-mini")
 API_KEY = os.environ.get("AGY_GUARD_API_KEY", "")
 API_STYLE = os.environ.get("AGY_GUARD_API_STYLE", "chat").lower()  # chat | responses | auto
 TIMEOUT = float(os.environ.get("AGY_GUARD_TIMEOUT", "8"))
+MAX_TOKENS = int(os.environ.get("AGY_GUARD_MAX_TOKENS", "600"))
+ALLOW_DECISION = os.environ.get("AGY_GUARD_ALLOW_DECISION", "auto_approve").strip() or "auto_approve"
 # conversation: approve once per conversation (recommended); global: remember across conversations
 CACHE_SCOPE = os.environ.get("AGY_GUARD_CACHE_SCOPE", "conversation").lower()
 CACHE_TTL_SECONDS = int(os.environ.get("AGY_GUARD_CACHE_TTL", str(7 * 86400)))
@@ -180,7 +182,7 @@ def split_shell_segments(cmd: str) -> list[list[str]]:
     segments: list[list[str]] = []
     cur: list[str] = []
     try:
-        lexer = shlex.shlex(cmd, posix=True)
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>")
         lexer.whitespace_split = True
         lexer.commenters = ""
         tokens = list(lexer)
@@ -192,16 +194,6 @@ def split_shell_segments(cmd: str) -> list[list[str]]:
             if cur:
                 segments.append(cur)
                 cur = []
-            continue
-        if any(op in tok for op in ("&&", "||", ";", "|")) and not tok.startswith(("http://", "https://")):
-            parts = re.split(r"(&&|\|\||;|\|)", tok)
-            for p in parts:
-                if p in ("&&", "||", ";", "|"):
-                    if cur:
-                        segments.append(cur)
-                        cur = []
-                elif p:
-                    cur.append(p)
             continue
         cur.append(tok)
     if cur:
@@ -372,7 +364,7 @@ def call_responses_api(user_msg: str) -> str:
         "model": MODEL,
         "instructions": SYSTEM_PROMPT,
         "input": user_msg,
-        "max_output_tokens": 120,
+        "max_output_tokens": MAX_TOKENS,
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{BASE_URL}/responses",
@@ -400,7 +392,7 @@ def call_chat_api(user_msg: str) -> str:
     body = json.dumps({
         "model": MODEL,
         "temperature": 0,
-        "max_tokens": 120,
+        "max_tokens": MAX_TOKENS,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_msg},
@@ -418,7 +410,15 @@ def call_chat_api(user_msg: str) -> str:
     )
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"]
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    content = (choices[0].get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
 
 
 def ask_reviewer(payload: dict) -> tuple[str, str]:
@@ -442,9 +442,12 @@ def ask_reviewer(payload: dict) -> tuple[str, str]:
     raw_text = ""
     for style in order:
         try:
-            raw_text = call_responses_api(review_context) if style == "responses" else call_chat_api(review_context)
-            if raw_text.strip():
+            candidate = call_responses_api(review_context) if style == "responses" else call_chat_api(review_context)
+            candidate = candidate if isinstance(candidate, str) else ""
+            if candidate.strip():
+                raw_text = candidate
                 break
+            last_err = f"{style}: empty content"
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
@@ -467,7 +470,7 @@ def ask_reviewer(payload: dict) -> tuple[str, str]:
     reason = str(result.get("reason", "")).strip()
 
     if verdict == "allow":
-        return "allow", reason
+        return ALLOW_DECISION, reason
     if verdict == "deny":
         return "deny", f"[{MODEL}] {reason or '审核器判定高危拦截'}"
     return "force_ask", f"[{MODEL}] {reason or '审核器建议人工确认'}"
@@ -479,7 +482,7 @@ def handle_post_tool_use(payload: dict) -> None:
     tool_name = str(tool_call.get("name") or "")
     args = tool_call.get("args", {}) or {}
     keys, cacheable = extract_cache_keys(tool_name, args)
-    if cacheable:
+    if cacheable or tool_id:
         cache_path = cache_file_for(payload)
         try:
             promote_pending(cache_path, tool_id, keys)
@@ -503,7 +506,7 @@ def handle_pre_tool_use(payload: dict) -> None:
             if is_sensitive_path(target):
                 reply_decision("deny", f"禁止访问敏感路径：{target}")
             if any(is_under(target, ws) for ws in workspaces) or any(is_under(target, d) for d in ALLOWED_AGY_DIRS):
-                reply_decision("allow")
+                reply_decision(ALLOW_DECISION)
 
     elif tool_name == "run_command":
         cmd = str(args.get("CommandLine") or args.get("command") or "")
@@ -515,13 +518,13 @@ def handle_pre_tool_use(payload: dict) -> None:
 
         is_risky = any(re.search(pat, cmd) for pat in RISKY_CMD_PATTERNS)
         if not bypass and not is_risky:
-            reply_decision("allow")
+            reply_decision(ALLOW_DECISION)
 
     # 2) Per-conversation approval cache (<1ms)
     cache_path = cache_file_for(payload)
     keys, cacheable = extract_cache_keys(tool_name, args)
     if cacheable and is_cached_approved(cache_path, keys):
-        reply_decision("allow")
+        reply_decision(ALLOW_DECISION)
 
     # 3) Grey zone: ask external LLM reviewer
     try:
@@ -531,7 +534,7 @@ def handle_pre_tool_use(payload: dict) -> None:
 
     if cacheable:
         try:
-            if decision == "allow":
+            if decision in ("allow", "auto_approve"):
                 mark_approved(cache_path, keys)
             elif decision in ("ask", "force_ask"):
                 mark_pending(cache_path, tool_id, keys)
